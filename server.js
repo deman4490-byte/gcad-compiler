@@ -1,3 +1,4 @@
+import 'dotenv/config';
 import express from 'express';
 import { createServer } from 'http';
 import { Server } from 'socket.io';
@@ -6,7 +7,7 @@ import fs from 'fs/promises';
 import path from 'path';
 import os from 'os';
 import { randomUUID } from 'crypto';
-import { GoogleGenAI } from '@google/genai';
+import { GoogleGenerativeAI } from '@google/generative-ai';
 
 const PORT = process.env.PORT || 3000;
 
@@ -15,8 +16,8 @@ const ALLOWED_ORIGIN = 'https://gcad-49m.pages.dev';
 const ARCHITECT_SYSTEM_PROMPT =
   "You are the GCAD AI Architect. You receive the current circuit's JSON state and a user request. You must output ONLY a valid JSON object containing { newNodes: [], newEdges: [] } that satisfies the request. Calculate exact X/Y coordinates to place new nodes neatly next to existing ones. Map edges to exact handle IDs.";
 
-const aiClient = process.env.GEMINI_API_KEY
-  ? new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY })
+const genAI = process.env.GEMINI_API_KEY
+  ? new GoogleGenerativeAI(process.env.GEMINI_API_KEY)
   : null;
 
 const app = express();
@@ -44,25 +45,28 @@ app.post('/api/architect', async (req, res) => {
     return res.status(400).json({ error: 'Missing prompt string' });
   }
 
-  if (!aiClient) {
+  if (!genAI) {
     return res.status(500).json({ error: 'GEMINI_API_KEY is not configured' });
   }
 
   try {
-    const response = await aiClient.models.generateContent({
+    const model = genAI.getGenerativeModel({
       model: process.env.GEMINI_MODEL || 'gemini-2.5-flash',
-      contents: JSON.stringify({
-        userRequest: prompt,
-        currentCircuit: { nodes, edges },
-      }),
-      config: {
-        systemInstruction: ARCHITECT_SYSTEM_PROMPT,
+      systemInstruction: ARCHITECT_SYSTEM_PROMPT,
+      generationConfig: {
         responseMimeType: 'application/json',
         temperature: 0.2,
       },
     });
 
-    const rawText = (response?.text || '')
+    const result = await model.generateContent(
+      JSON.stringify({
+        userRequest: prompt,
+        currentCircuit: { nodes, edges },
+      })
+    );
+
+    const rawText = (result?.response?.text?.() || '')
       .trim()
       .replace(/^```(?:json)?\s*/i, '')
       .replace(/\s*```$/, '');
