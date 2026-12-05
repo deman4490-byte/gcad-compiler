@@ -34,8 +34,31 @@ app.use((req, res, next) => {
 });
 
 app.get('/health', (_req, res) => {
-  res.json({ status: 'ok', service: 'gcad-compiler-stream' });
+  res.json({
+    status: 'ok',
+    service: 'gcad-compiler-stream',
+    architectVersion: 'v3-auto-discover',
+  });
 });
+
+async function discoverFlashModel(apiKey) {
+  const res = await fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`
+  );
+  if (!res.ok) return null;
+  const data = await res.json();
+  const models = Array.isArray(data?.models) ? data.models : [];
+  const supported = models.filter(
+    (m) =>
+      Array.isArray(m.supportedGenerationMethods) &&
+      m.supportedGenerationMethods.includes('generateContent')
+  );
+  const flash =
+    supported.find((m) => /flash-lite/i.test(m.name)) ||
+    supported.find((m) => /flash/i.test(m.name)) ||
+    supported[0];
+  return flash ? flash.name.replace(/^models\//, '') : null;
+}
 
 app.post('/api/architect', async (req, res) => {
   const { prompt, nodes = [], edges = [] } = req.body || {};
@@ -49,35 +72,39 @@ app.post('/api/architect', async (req, res) => {
   }
 
   try {
-    const modelNames = [
+    const candidates = [
       process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite',
+      'gemini-2.5-flash-lite',
       'gemini-3.5-flash',
-      'gemini-3-flash',
-      'gemini-2.5-flash',
+      'gemini-2.0-flash',
     ];
+    const errors = [];
     let result = null;
-    let lastErr = null;
 
-    for (const modelName of [...new Set(modelNames)]) {
+    const runWithModel = async (modelName) => {
+      const model = genAI.getGenerativeModel({
+        model: modelName,
+        systemInstruction: ARCHITECT_SYSTEM_PROMPT,
+        generationConfig: {
+          responseMimeType: 'application/json',
+          temperature: 0.2,
+        },
+      });
+
+      return model.generateContent(
+        JSON.stringify({
+          userRequest: prompt,
+          currentCircuit: { nodes, edges },
+        })
+      );
+    };
+
+    for (const modelName of [...new Set(candidates)]) {
       try {
-        const model = genAI.getGenerativeModel({
-          model: modelName,
-          systemInstruction: ARCHITECT_SYSTEM_PROMPT,
-          generationConfig: {
-            responseMimeType: 'application/json',
-            temperature: 0.2,
-          },
-        });
-
-        result = await model.generateContent(
-          JSON.stringify({
-            userRequest: prompt,
-            currentCircuit: { nodes, edges },
-          })
-        );
+        result = await runWithModel(modelName);
         break;
       } catch (err) {
-        lastErr = err;
+        errors.push(`${modelName}: ${err?.message || err}`);
         if (!/404|not[_ ]found|no longer available/i.test(err?.message || '')) {
           throw err;
         }
@@ -85,7 +112,12 @@ app.post('/api/architect', async (req, res) => {
     }
 
     if (!result) {
-      throw lastErr || new Error('No compatible Gemini model responded');
+      const discovered = await discoverFlashModel(GEMINI_API_KEY).catch(() => null);
+      if (discovered) {
+        result = await runWithModel(discovered);
+      } else {
+        throw new Error(errors.join(' | ') || 'No compatible Gemini model found');
+      }
     }
 
     const rawText = (result?.response?.text?.() || '')
