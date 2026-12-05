@@ -33,31 +33,91 @@ app.use((req, res, next) => {
   return next();
 });
 
+app.get('/', (_req, res) => {
+  res.json({
+    status: 'ok',
+    service: 'gcad-compiler-stream',
+    architectVersion: 'v4-3.5-flash-lite',
+  });
+});
+
 app.get('/health', (_req, res) => {
   res.json({
     status: 'ok',
     service: 'gcad-compiler-stream',
-    architectVersion: 'v3-auto-discover',
+    architectVersion: 'v4-3.5-flash-lite',
   });
 });
 
-async function discoverFlashModel(apiKey) {
-  const res = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`
+async function callGeminiArchitect(apiKey, modelName, prompt, nodes, edges) {
+  const userPayload = JSON.stringify({
+    userRequest: prompt,
+    currentCircuit: { nodes, edges },
+  });
+
+  const restRes = await fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelName)}:generateContent`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': apiKey,
+      },
+      body: JSON.stringify({
+        systemInstruction: {
+          parts: [{ text: ARCHITECT_SYSTEM_PROMPT }],
+        },
+        contents: [
+          {
+            role: 'user',
+            parts: [{ text: userPayload }],
+          },
+        ],
+        generationConfig: {
+          responseMimeType: 'application/json',
+        },
+      }),
+    }
   );
-  if (!res.ok) return null;
+
+  if (restRes.ok) {
+    const data = await restRes.json();
+    const text =
+      data?.candidates?.[0]?.content?.parts
+        ?.map((p) => p.text || '')
+        .join('') || '';
+    if (text) return text;
+  }
+
+  const errBody = await restRes.text().catch(() => '');
+  throw new Error(`HTTP ${restRes.status}: ${errBody}`);
+}
+
+async function callInteractionsApi(apiKey, modelName, prompt, nodes, edges) {
+  const res = await fetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-goog-api-key': apiKey,
+    },
+    body: JSON.stringify({
+      model: modelName,
+      input: `${ARCHITECT_SYSTEM_PROMPT}\n\n${JSON.stringify({
+        userRequest: prompt,
+        currentCircuit: { nodes, edges },
+      })}`,
+    }),
+  });
+
+  if (!res.ok) {
+    const errBody = await res.text().catch(() => '');
+    throw new Error(`Interactions HTTP ${res.status}: ${errBody}`);
+  }
+
   const data = await res.json();
-  const models = Array.isArray(data?.models) ? data.models : [];
-  const supported = models.filter(
-    (m) =>
-      Array.isArray(m.supportedGenerationMethods) &&
-      m.supportedGenerationMethods.includes('generateContent')
-  );
-  const flash =
-    supported.find((m) => /flash-lite/i.test(m.name)) ||
-    supported.find((m) => /flash/i.test(m.name)) ||
-    supported[0];
-  return flash ? flash.name.replace(/^models\//, '') : null;
+  const outputs = Array.isArray(data?.outputs) ? data.outputs : [];
+  const textOutput = outputs.find((o) => typeof o?.text === 'string')?.text || '';
+  return textOutput;
 }
 
 app.post('/api/architect', async (req, res) => {
@@ -67,65 +127,50 @@ app.post('/api/architect', async (req, res) => {
     return res.status(400).json({ error: 'Missing prompt string' });
   }
 
-  if (!genAI) {
+  if (!GEMINI_API_KEY) {
     return res.status(500).json({ error: 'GEMINI_API_KEY is not configured' });
   }
 
   try {
-    const candidates = [
-      process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite',
-      'gemini-2.5-flash-lite',
-      'gemini-3.5-flash',
-      'gemini-2.0-flash',
-    ];
+    const targetModel = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
+    let rawText = '';
     const errors = [];
-    let result = null;
 
-    const runWithModel = async (modelName) => {
-      const model = genAI.getGenerativeModel({
-        model: modelName,
-        systemInstruction: ARCHITECT_SYSTEM_PROMPT,
-        generationConfig: {
-          responseMimeType: 'application/json',
-          temperature: 0.2,
-        },
-      });
+    try {
+      rawText = await callGeminiArchitect(GEMINI_API_KEY, targetModel, prompt, nodes, edges);
+    } catch (err) {
+      errors.push(err.message);
+    }
 
-      return model.generateContent(
-        JSON.stringify({
-          userRequest: prompt,
-          currentCircuit: { nodes, edges },
-        })
-      );
-    };
-
-    for (const modelName of [...new Set(candidates)]) {
+    if (!rawText) {
       try {
-        result = await runWithModel(modelName);
-        break;
+        rawText = await callInteractionsApi(GEMINI_API_KEY, targetModel, prompt, nodes, edges);
       } catch (err) {
-        errors.push(`${modelName}: ${err?.message || err}`);
-        if (!/404|not[_ ]found|no longer available/i.test(err?.message || '')) {
-          throw err;
-        }
+        errors.push(err.message);
       }
     }
 
-    if (!result) {
-      const discovered = await discoverFlashModel(GEMINI_API_KEY).catch(() => null);
-      if (discovered) {
-        result = await runWithModel(discovered);
-      } else {
-        throw new Error(errors.join(' | ') || 'No compatible Gemini model found');
-      }
+    if (!rawText && genAI) {
+      const model = genAI.getGenerativeModel({
+        model: targetModel,
+        systemInstruction: ARCHITECT_SYSTEM_PROMPT,
+      });
+      const sdkRes = await model.generateContent(
+        JSON.stringify({ userRequest: prompt, currentCircuit: { nodes, edges } })
+      );
+      rawText = sdkRes?.response?.text?.() || '';
     }
 
-    const rawText = (result?.response?.text?.() || '')
+    if (!rawText) {
+      throw new Error(errors.join(' | ') || 'Empty response from Gemini');
+    }
+
+    const cleaned = rawText
       .trim()
       .replace(/^```(?:json)?\s*/i, '')
       .replace(/\s*```$/, '');
 
-    const parsed = JSON.parse(rawText);
+    const parsed = JSON.parse(cleaned);
 
     return res.json({
       newNodes: Array.isArray(parsed?.newNodes) ? parsed.newNodes : [],
@@ -134,7 +179,7 @@ app.post('/api/architect', async (req, res) => {
   } catch (err) {
     console.error('[GCAD] Architect error:', err);
     return res.status(500).json({
-      error: 'Architect synthesis failed',
+      error: 'Architect synthesis failed (v4-3.5-flash-lite)',
       details: err.message,
     });
   }
