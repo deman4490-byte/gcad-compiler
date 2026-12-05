@@ -10,6 +10,8 @@ import { GoogleGenAI } from '@google/genai';
 
 const PORT = process.env.PORT || 3000;
 
+const ALLOWED_ORIGIN = 'https://gcad-49m.pages.dev';
+
 const ARCHITECT_SYSTEM_PROMPT =
   "You are the GCAD AI Architect. You receive the current circuit's JSON state and a user request. You must output ONLY a valid JSON object containing { newNodes: [], newEdges: [] } that satisfies the request. Calculate exact X/Y coordinates to place new nodes neatly next to existing ones. Map edges to exact handle IDs.";
 
@@ -21,7 +23,8 @@ const app = express();
 app.use(express.json({ limit: '2mb' }));
 
 app.use((req, res, next) => {
-  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Origin', ALLOWED_ORIGIN);
+  res.setHeader('Vary', 'Origin');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
   if (req.method === 'OPTIONS') {
@@ -81,7 +84,7 @@ app.post('/api/architect', async (req, res) => {
 const httpServer = createServer(app);
 const io = new Server(httpServer, {
   cors: {
-    origin: '*',
+    origin: ALLOWED_ORIGIN,
     methods: ['GET', 'POST'],
   },
 });
