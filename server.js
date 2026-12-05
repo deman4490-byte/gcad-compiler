@@ -14,7 +14,7 @@ const PORT = process.env.PORT || 3000;
 const ALLOWED_ORIGIN = 'https://gcad-49m.pages.dev';
 
 const ARCHITECT_SYSTEM_PROMPT =
-  "You are the GCAD AI Architect. You receive the current circuit's JSON state and a user request. You must output ONLY a valid JSON object containing { newNodes: [], newEdges: [] } that satisfies the request. Calculate exact X/Y coordinates to place new nodes neatly next to existing ones. Map edges to exact handle IDs.";
+  "You are the GCAD AI Architect. You receive the current circuit's JSON state and a user request. You must output ONLY a valid JSON object containing { newNodes: [], newEdges: [] } that satisfies the request. Calculate exact X/Y coordinates to place new nodes neatly next to existing ones. Available node types and exact handle IDs: 'arduinoUno' (handles: D0..D13, A0..A5, 5V, 3V3, GND), 'esp32' (handles: 3V3, GND, GPIO4, GPIO5, GPIO18, GPIO19, GPIO21, GPIO22), 'dht22' (handles: VCC, DATA, NC, GND), 'ldr' (handles: A, B), 'ina219' (handles: VCC, GND, SCL, SDA, VIN+, VIN-), 'resistor' (handles: a, b), 'led' (handles: anode, cathode). Give every new node { id, type, position: { x, y }, data: { label } } and every new edge { id, source, sourceHandle, target, targetHandle }. Map edges to exact handle IDs.";
 
 const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || '').trim();
 const genAI = GEMINI_API_KEY ? new GoogleGenerativeAI(GEMINI_API_KEY) : null;
@@ -50,9 +50,10 @@ app.post('/api/architect', async (req, res) => {
 
   try {
     const modelNames = [
-      process.env.GEMINI_MODEL || 'gemini-2.5-flash',
-      'gemini-2.0-flash',
-      'gemini-1.5-flash',
+      process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite',
+      'gemini-3.5-flash',
+      'gemini-3-flash',
+      'gemini-2.5-flash',
     ];
     let result = null;
     let lastErr = null;
@@ -77,7 +78,7 @@ app.post('/api/architect', async (req, res) => {
         break;
       } catch (err) {
         lastErr = err;
-        if (!/404|not found/i.test(err?.message || '')) {
+        if (!/404|not[_ ]found|no longer available/i.test(err?.message || '')) {
           throw err;
         }
       }
