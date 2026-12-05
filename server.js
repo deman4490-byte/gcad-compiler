@@ -16,9 +16,8 @@ const ALLOWED_ORIGIN = 'https://gcad-49m.pages.dev';
 const ARCHITECT_SYSTEM_PROMPT =
   "You are the GCAD AI Architect. You receive the current circuit's JSON state and a user request. You must output ONLY a valid JSON object containing { newNodes: [], newEdges: [] } that satisfies the request. Calculate exact X/Y coordinates to place new nodes neatly next to existing ones. Map edges to exact handle IDs.";
 
-const genAI = process.env.GEMINI_API_KEY
-  ? new GoogleGenerativeAI(process.env.GEMINI_API_KEY)
-  : null;
+const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || '').trim();
+const genAI = GEMINI_API_KEY ? new GoogleGenerativeAI(GEMINI_API_KEY) : null;
 
 const app = express();
 app.use(express.json({ limit: '2mb' }));
@@ -50,21 +49,43 @@ app.post('/api/architect', async (req, res) => {
   }
 
   try {
-    const model = genAI.getGenerativeModel({
-      model: process.env.GEMINI_MODEL || 'gemini-2.5-flash',
-      systemInstruction: ARCHITECT_SYSTEM_PROMPT,
-      generationConfig: {
-        responseMimeType: 'application/json',
-        temperature: 0.2,
-      },
-    });
+    const modelNames = [
+      process.env.GEMINI_MODEL || 'gemini-2.5-flash',
+      'gemini-2.0-flash',
+      'gemini-1.5-flash',
+    ];
+    let result = null;
+    let lastErr = null;
 
-    const result = await model.generateContent(
-      JSON.stringify({
-        userRequest: prompt,
-        currentCircuit: { nodes, edges },
-      })
-    );
+    for (const modelName of [...new Set(modelNames)]) {
+      try {
+        const model = genAI.getGenerativeModel({
+          model: modelName,
+          systemInstruction: ARCHITECT_SYSTEM_PROMPT,
+          generationConfig: {
+            responseMimeType: 'application/json',
+            temperature: 0.2,
+          },
+        });
+
+        result = await model.generateContent(
+          JSON.stringify({
+            userRequest: prompt,
+            currentCircuit: { nodes, edges },
+          })
+        );
+        break;
+      } catch (err) {
+        lastErr = err;
+        if (!/404|not found/i.test(err?.message || '')) {
+          throw err;
+        }
+      }
+    }
+
+    if (!result) {
+      throw lastErr || new Error('No compatible Gemini model responded');
+    }
 
     const rawText = (result?.response?.text?.() || '')
       .trim()
@@ -78,6 +99,7 @@ app.post('/api/architect', async (req, res) => {
       newEdges: Array.isArray(parsed?.newEdges) ? parsed.newEdges : [],
     });
   } catch (err) {
+    console.error('[GCAD] Architect error:', err);
     return res.status(500).json({
       error: 'Architect synthesis failed',
       details: err.message,
